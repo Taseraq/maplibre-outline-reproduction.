@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>MapLibre GL JS polygon outline indexing reproduction</title>
+<style>
+  body { margin: 1rem; font: 16px system-ui, sans-serif; color: #172534; }
+  h1 { font-size: 1.3rem; }
+  label { display: inline-block; margin: 0 .75rem .5rem 0; }
+  #map { width: min(100%, 840px); height: 660px; background: #e8eef5; }
+  canvas { display: block; }
+</style>
+<h1>MapLibre GL JS polygon outline indexing reproduction</h1>
+<p>Look for red strokes cutting through the rows of holes. Reverse the order or switch off fill antialiasing while keeping the camera fixed.</p>
+<label>Feature order <select id="order"><option value="forward">Small, then large</option><option value="reverse">Large, then small</option><option value="alone">Large only</option></select></label>
+<label><input id="aa" type="checkbox" checked> Fill antialiasing</label>
+<label>Projection <select id="projection"><option value="mercator">Mercator</option><option value="globe">Globe</option></select></label>
+<p id="status" role="status">Loading MapLibre GL JS…</p>
+<div id="map" aria-label="Synthetic polygon outlines"></div>
+<script>
+(async () => {
+  const query = new URLSearchParams(location.search);
+  const version = query.get('version') === '5.24.2' ? '5.24.2' : '6.23.0';
+  const local = query.has('capture') && location.hostname === '127.0.0.1';
+  const trial = query.has('experimental');
+  const control = query.has('control');
+  const extra = local && query.has('extra');
+  const metrics = local && query.has('metrics');
+  const status = document.querySelector('#status');
+  const messages = [];
+  window.addEventListener('error', event => messages.push({type: 'error', text: event.message || 'Resource load error'}));
+  for (const type of ['warn', 'error']) {
+    const original = console[type].bind(console);
+    console[type] = (...args) => { messages.push({type, text: args.map(String).join(' ')}); original(...args); };
+  }
+  const asset = extension => local ? `/maplibre-${version}.${extension}` : `https://unpkg.com/maplibre-gl@${version}/dist/maplibre-gl.${extension}`;
+  let maplibregl;
+  if (version === '5.24.2') {
+    const script = document.createElement('script');
+    script.src = asset('js');
+    const loaded = new Promise((resolve, reject) => { script.onload = resolve; script.onerror = () => reject(new Error('Could not load MapLibre GL JS')); });
+    document.head.append(script);
+    await loaded;
+    maplibregl = window.maplibregl;
+  } else {
+    maplibregl = await import(asset('mjs'));
+  }
+  if (local && (trial || control)) {
+    const worker = trial ? 'experimental' : 'control';
+    maplibregl.setWorkerUrl(version === '5.24.2' ? `/worker-${worker}.js` : `/worker-${worker}.mjs`);
+  }
+  const actualVersion = maplibregl.getVersion?.() ?? maplibregl.version;
+
+  // Generate tile-grid coordinates first so neighbours survive vector-tile quantisation.
+  const tile = [16, 14];
+  const coordinate = ([x, y]) => {
+    const worldX = (tile[0] + x / 8192) / 32;
+    const worldY = (tile[1] + y / 8192) / 32;
+    return [360 * worldX - 180, Math.atan(Math.sinh(Math.PI * (1 - 2 * worldY))) * 180 / Math.PI];
+  };
+  const box = (x, y, w, h) => [[x,y], [x+w,y], [x+w,y+h], [x,y+h], [x,y]];
+  const exterior = box(350, 350, 7490, 7490);
+  const holes = [];
+  for (let row = 0; row < 16; row++) {
+    for (let col = 0; col < 16; col++) {
+      const x = 460 + col * 460, y = 460 + row * 460;
+      const teeth = Array.from({length: 260}, (_, i) => [x + i * 1.5, y + (i % 2) * 55]);
+      holes.push([...teeth, [x + 390,y+350], [x,y+350], teeth[0]].reverse());
+    }
+  }
+  const polygon = (id, rings) => ({type:'Feature', id, properties:{}, geometry:{type:'Polygon', coordinates:rings.map(ring=>ring.map(coordinate))}});
+  const small = polygon(1, [box(210, 355, 65, 65)]);
+  const large = polygon(2, [exterior, ...holes]);
+  const features = {forward:[small,large], reverse:[large,small], alone:[large]};
+  if (extra) {
+    features.small = [small];
+    features.multi = [{type:'Feature', properties:{}, geometry:{type:'MultiPolygon',coordinates:[small.geometry.coordinates,large.geometry.coordinates]}}];
+  }
+  const collection = order => ({type:'FeatureCollection', features:features[order]});
+  const order = document.querySelector('#order');
+  const aa = document.querySelector('#aa');
+  const projection = document.querySelector('#projection');
+  const map = new maplibregl.Map({
+    container:'map', center:coordinate([4096,4096]), zoom:5.35, pixelRatio:1,
+    interactive:false, attributionControl:false, renderWorldCopies:false,
+    canvasContextAttributes:{preserveDrawingBuffer:local},
+    style:{version:8, sources:{}, layers:[{id:'background',type:'background',paint:{'background-color':'#e8eef5'}}]},
+  });
+  map.on('error', event => messages.push({type:'map-error',text:event.error.message}));
+  await new Promise(resolve => map.once('load', resolve));
+  map.addSource('synthetic',{type:'geojson', data:collection('forward'), tolerance:0, buffer:0, maxzoom:5});
+  map.addLayer({id:'polygon',source:'synthetic',type:'fill',paint:{'fill-color':'#477ba4','fill-outline-color':'#dc1d38','fill-antialias':true}});
+  order.onchange = () => map.getSource('synthetic').setData(collection(order.value));
+  aa.onchange = () => map.setPaintProperty('polygon','fill-antialias',aa.checked);
+  projection.onchange = () => map.setProjection({type:projection.value});
+  status.textContent = `MapLibre GL JS ${actualVersion} · Two synthetic polygons · Large polygon has ${holes.length} holes and ${[exterior,...holes].reduce((n,ring)=>n+ring.length,0).toLocaleString('en-US')} coordinates including closures`;
+  if (!local) return;
+
+  const settle = async change => {
+    change();
+    const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
+    await wait(400);
+    const deadline = performance.now() + 20000;
+    while (!map.areTilesLoaded() || !map.loaded()) {
+      if (performance.now() > deadline) throw new Error('Map tiles did not settle');
+      await wait(50);
+    }
+    await new Promise(resolve => { map.once('render', resolve); map.triggerRepaint(); });
+  };
+  const canvas = map.getCanvas();
+  const gl = canvas.getContext('webgl2');
+  const rendererInfo = gl.getExtension('WEBGL_debug_renderer_info');
+  const report = {requestedVersion:version, version:actualVersion, userAgent:navigator.userAgent,
+    renderer:rendererInfo ? gl.getParameter(rendererInfo.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER), frames:[], messages};
+  const post = (name, body) => fetch(`/capture/${name}`,{method:'POST',body});
+  const prefix = `${version.replaceAll('.','-')}${trial ? '-experimental' : control ? '-control' : ''}${extra ? '-extra' : ''}${metrics ? '-metrics' : ''}`;
+  let drawCounts;
+  let pendingSample;
+  if (metrics) for (const method of ['drawElements','drawArrays','drawElementsInstanced','drawArraysInstanced']) {
+    const original = gl[method].bind(gl);
+    gl[method] = (...args) => {
+      const key = `${method}:${args[0]}`;
+      if (drawCounts) drawCounts[key] = (drawCounts[key] || 0) + 1;
+      return original(...args);
+    };
+  }
+  if (metrics) {
+    const render = map.painter.render.bind(map.painter);
+    map.painter.render = (...args) => {
+      if (!pendingSample) return render(...args);
+      const resolve = pendingSample;
+      pendingSample = undefined;
+      drawCounts = {};
+      const start = performance.now();
+      const result = render(...args);
+      resolve({cpuSubmissionMs:performance.now()-start, drawCalls:drawCounts});
+      drawCounts = undefined;
+      return result;
+    };
+  }
+  function sampleFrame() {
+    return new Promise(resolve => {
+      pendingSample = resolve;
+      map.triggerRepaint();
+    });
+  }
+  for (const view of ['mercator','globe']) {
+    await settle(() => map.setProjection({type:view}));
+    const cases = metrics ? [['forward',true],['reverse',true],['forward',false]] : extra ? [['small',true],['multi',true],['multi',false]] :
+      [['forward',true],['reverse',true],['alone',true],['forward',false],['reverse',false]];
+    for (const [mode, enabled] of cases) {
+      const start = performance.now();
+      await settle(() => {
+        map.getSource('synthetic').setData(collection(mode));
+        map.setPaintProperty('polygon','fill-antialias',enabled);
+      });
+      const wallMs = performance.now() - start;
+      const file = `${prefix}-${view}-${mode}-${enabled?'aa':'off'}.png`;
+      const blob = await new Promise(resolve => canvas.toBlob(resolve));
+      if (!(await post(file,blob)).ok) throw new Error('Failed to write capture');
+      const frame = {file,wallMs,center:map.getCenter().toArray(),zoom:map.getZoom(),dimensions:[canvas.width,canvas.height]};
+      if (metrics) {
+        for(let i=0;i<5;i++) await sampleFrame();
+        frame.samples=[];
+        for(let i=0;i<20;i++) frame.samples.push(await sampleFrame());
+      }
+      report.frames.push(frame);
+    }
+  }
+  await post(`${prefix}.json`, JSON.stringify(report,null,2));
+  status.textContent += ' · Capture complete';
+})().catch(error => { document.querySelector('#status').textContent = String(error); console.error(error); });
+</script>
+</html>
